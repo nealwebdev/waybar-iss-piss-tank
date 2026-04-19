@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Waybar custom module: ISS urine-tank fill + live ISS telemetry.
+
+Primary reading: ISS Urine Processor Assembly fill level (NODE3000005)
+from NASA's public Lightstreamer telemetry. Tooltip adds position,
+altitude, velocity, and visibility from wheretheiss.at.
+"""
+import http.client
+import json
+import os
+import re
+import socket
+import ssl
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+CACHE_PATH = os.path.expanduser("~/.cache/iss-piss-tank.json")
+CACHE_MAX_AGE_S = 6 * 60 * 60  # show cached position up to 6h old
+
+# ─── Lightstreamer ─────────────────────────────────────────────────────────────
+LS_HOST = "push.lightstreamer.com"
+LS_CID = "mgQkwtwdysogQz2BJ4Ji+kOj2Bg"
+LS_ADAPTER = "ISSLIVE"
+LS_ITEM = "NODE3000005"
+LS_TIMEOUT = 10.0
+
+HEX_LINE = re.compile(r"^[0-9a-fA-F]+$")
+
+# ─── Visuals ───────────────────────────────────────────────────────────────────
+# 8-step Unicode block gauge. All of these are in the BMP and render reliably
+# even when a Nerd Font's PUA glyphs don't.
+FILL_BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+WALL_L, WALL_R = "▏", "▕"   # 1/8 block edges, look like tank walls
+
+# ─── Mini-map ──────────────────────────────────────────────────────────────────
+# 40 cols × 11 rows rough world map. '.' ocean, '▒' land.
+# Row 0 = 90°N … Row 10 = 90°S; Col 0 = 180°W … Col 39 = 171°E.
+WORLD_MAP = [
+    "........................................",
+    "....▒▒▒▒▒▒▒▒..▒▒▒▒...▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒",
+    "....▒▒▒▒▒▒▒▒▒▒..▒▒...▒▒▒▒▒▒▒▒▒▒▒▒▒▒..▒▒.",
+    "....▒▒▒▒▒......▒▒▒▒.▒▒▒▒▒.▒▒▒▒▒▒......▒.",
+    "........▒▒▒..▒▒▒▒▒▒.▒▒.▒▒▒▒▒.▒▒▒▒▒▒.....",
+    "............▒▒▒▒▒▒.▒▒▒▒▒▒.....▒▒▒▒▒▒....",
+    "............▒▒▒▒▒▒.▒▒▒▒........▒▒▒▒.....",
+    "..............▒▒▒...▒▒..........▒▒▒▒....",
+    "...............▒........................",
+    "........................................",
+    "▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒",
+]
+MAP_W, MAP_H = 40, len(WORLD_MAP)
+MARKER_COLOR = "#ff7070"
+
+# Tooltip icons — pango falls back to any installed font, so Nerd glyphs are fine here.
+ICON_TANK = "\uf043"     # fa-tint (water drop)
+ICON_ALT = "\uf077"      # fa-chevron-up
+ICON_VEL = "\uf3fd"      # fa-tachometer
+ICON_POS = "\uf041"      # fa-map-marker
+ICON_SUN = "\uf185"      # fa-sun
+ICON_NIGHT = "\uf186"    # fa-moon
+ICON_SAT = "\uf0ac"      # fa-globe
+
+
+def _set_sock_timeout(resp, seconds):
+    raw = getattr(resp.fp, "raw", None)
+    if raw is not None and hasattr(raw, "_sock"):
+        raw._sock.settimeout(max(0.5, seconds))
+
+
+def _readline(resp):
+    """Read one TLCP line, transparently skipping HTTP chunk-size framing."""
+    while True:
+        raw = resp.fp.readline()
+        if not raw:
+            return ""
+        s = raw.decode(errors="replace").rstrip("\r\n")
+        if HEX_LINE.fullmatch(s) and len(s) <= 6:
+            continue
+        return s
+
+
+def fetch_tank():
+    """Return tank fill percentage as float, or raise on failure."""
+    ctx = ssl.create_default_context()
+    deadline = time.time() + LS_TIMEOUT
+
+    conn = http.client.HTTPSConnection(LS_HOST, timeout=6, context=ctx)
+    conn.request(
+        "POST",
+        "/lightstreamer/create_session.txt",
+        urllib.parse.urlencode({
+            "LS_op2": "create",
+            "LS_cid": LS_CID,
+            "LS_adapter_set": LS_ADAPTER,
+        }),
+        {"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    resp = conn.getresponse()
+    if resp.status != 200:
+        raise RuntimeError(f"create_session HTTP {resp.status}")
+    _set_sock_timeout(resp, deadline - time.time())
+
+    if _readline(resp) != "OK":
+        raise RuntimeError("bad create_session preamble")
+
+    sess = {}
+    while True:
+        line = _readline(resp)
+        if line == "":
+            break
+        k, _, v = line.partition(":")
+        sess[k.strip()] = v.strip()
+    sid = sess.get("SessionId")
+    ctrl_host = sess.get("ControlAddress") or LS_HOST
+    if not sid:
+        raise RuntimeError("no SessionId")
+
+    ctrl = http.client.HTTPSConnection(ctrl_host, timeout=6, context=ctx)
+    ctrl.request(
+        "POST",
+        "/lightstreamer/control.txt",
+        urllib.parse.urlencode({
+            "LS_session": sid,
+            "LS_Table": "1",
+            "LS_op": "add",
+            "LS_mode": "MERGE",
+            "LS_snapshot": "true",
+            "LS_schema": "Value",
+            "LS_id": LS_ITEM,
+        }),
+        {"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    r2 = ctrl.getresponse()
+    if not r2.read().decode(errors="replace").lstrip().startswith("OK"):
+        raise RuntimeError("subscribe rejected")
+
+    while time.time() < deadline:
+        _set_sock_timeout(resp, deadline - time.time())
+        try:
+            s = _readline(resp)
+        except socket.timeout:
+            break
+        if not s:
+            continue
+        if s.startswith("1,"):
+            parts = s[2:].split("|", 1)
+            return float(parts[1] if len(parts) == 2 else parts[0])
+    raise RuntimeError("timeout waiting for snapshot")
+
+
+def _read_cache():
+    try:
+        with open(CACHE_PATH) as f:
+            c = json.load(f)
+        if time.time() - c.get("fetched_at", 0) <= CACHE_MAX_AGE_S:
+            return c.get("data"), c.get("fetched_at", 0)
+    except Exception:
+        pass
+    return None, 0
+
+
+def _write_cache(data):
+    try:
+        os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
+        tmp = CACHE_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"fetched_at": time.time(), "data": data}, f)
+        os.replace(tmp, CACHE_PATH)
+    except Exception as e:
+        sys.stderr.write(f"cache write failed: {e!r}\n")
+
+
+def _fetch_position_once(timeout):
+    req = urllib.request.Request(
+        "https://api.wheretheiss.at/v1/satellites/25544",
+        headers={"User-Agent": "waybar-iss-piss"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+def fetch_position():
+    """Return (data_dict, age_seconds). Falls back to cache on network failure.
+    age_seconds == 0 means fresh; > 0 means cache with that staleness."""
+    last_err = None
+    for attempt, timeout in enumerate((4, 9), start=1):
+        try:
+            data = _fetch_position_once(timeout)
+            _write_cache(data)
+            return data, 0
+        except Exception as e:
+            last_err = e
+            sys.stderr.write(f"position fetch attempt {attempt} failed: {e!r}\n")
+
+    cached, fetched_at = _read_cache()
+    if cached is not None:
+        return cached, max(0, int(time.time() - fetched_at))
+    sys.stderr.write(f"position fetch gave up: {last_err!r}\n")
+    return None, 0
+
+
+def fill_glyph(pct):
+    """Map 0–100 to one of 8 vertical fill blocks."""
+    idx = max(0, min(len(FILL_BLOCKS) - 1, int(round(pct / 100 * (len(FILL_BLOCKS) - 1)))))
+    return FILL_BLOCKS[idx]
+
+
+def tank_visual(pct):
+    """Tank with side walls + fill level, e.g.  ▏▅▕  — reads as a physical gauge."""
+    return f"{WALL_L}{fill_glyph(pct)}{WALL_R}"
+
+
+def render_mini_map(lat, lon):
+    """Return pango-markup string: world map with a colored ISS marker."""
+    col = max(0, min(MAP_W - 1, int(round((lon + 180) / 360 * (MAP_W - 1)))))
+    row = max(0, min(MAP_H - 1, int(round((90 - lat) / 180 * (MAP_H - 1)))))
+    out = []
+    for r, line in enumerate(WORLD_MAP):
+        if r == row:
+            left, right = line[:col], line[col + 1:]
+            marker = f"<span foreground='{MARKER_COLOR}'><b>●</b></span>"
+            out.append(left + marker + right)
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def classify(pct):
+    if pct >= 90:
+        return "critical"
+    if pct >= 70:
+        return "warning"
+    return "normal"
+
+
+def fmt_latlon(lat, lon):
+    ns = "N" if lat >= 0 else "S"
+    ew = "E" if lon >= 0 else "W"
+    return f"{abs(lat):.2f}°{ns} {abs(lon):.2f}°{ew}"
+
+
+def fmt_age(seconds):
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def build_tooltip(pct, pos, pos_age=0):
+    bar_cells = 12
+    filled = max(0, min(bar_cells, int(round(pct / 100 * bar_cells))))
+    bar = "█" * filled + "░" * (bar_cells - filled)
+    lines = [
+        f"<b>ISS Urine Tank · {pct:.1f}%</b>",
+        f"{ICON_TANK}  <tt>▕{bar}▏</tt>",
+        "",
+    ]
+    if pos:
+        vis = pos.get("visibility", "?")
+        vis_icon = ICON_SUN if vis == "daylight" else ICON_NIGHT
+        header = f"<b>{ICON_SAT}  ISS Zarya · #25544</b>"
+        if pos_age > 30:
+            header += f"   <i>(cached {fmt_age(pos_age)} ago)</i>"
+        lines += [
+            header,
+            f"{ICON_POS}  {fmt_latlon(pos['latitude'], pos['longitude'])}",
+            f"{ICON_ALT}  {pos['altitude']:.1f} km altitude",
+            f"{ICON_VEL}  {pos['velocity']:,.0f} km/h",
+            f"{vis_icon}  {vis}",
+            "",
+            f"<tt>{render_mini_map(pos['latitude'], pos['longitude'])}</tt>",
+        ]
+    else:
+        lines.append("<i>(position unavailable)</i>")
+    lines += ["", "<i>NASA Lightstreamer · wheretheiss.at</i>"]
+    return "\n".join(lines)
+
+
+def main():
+    try:
+        pct = fetch_tank()
+    except Exception as e:
+        out = {
+            "text": f"{ICON_TANK} --",
+            "alt": "error",
+            "class": "error",
+            "tooltip": f"ISS telemetry unavailable: {e}",
+        }
+        sys.stdout.write(json.dumps(out) + "\n")
+        return
+
+    pos, pos_age = fetch_position()
+    css_class = classify(pct)
+    out = {
+        "text": f"{tank_visual(pct)} {pct:.0f}%",
+        "alt": css_class,
+        "class": css_class,
+        "percentage": int(round(pct)),
+        "tooltip": build_tooltip(pct, pos, pos_age),
+    }
+    sys.stdout.write(json.dumps(out) + "\n")
+
+
+if __name__ == "__main__":
+    main()
